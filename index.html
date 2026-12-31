@@ -1,0 +1,387 @@
+
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FRUVER CONTROL - Cámara</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f2f6f3;font-family:Arial,sans-serif;color:#20352b}
+header{background:#176b45;color:white;padding:18px;text-align:center}
+main{max-width:650px;margin:20px auto;padding:16px}
+.card{background:white;border-radius:14px;padding:18px;margin-bottom:15px;box-shadow:0 2px 10px #0001}
+h2{margin-top:0}
+video{width:100%;background:#111;border-radius:10px;max-height:420px}
+button{border:0;border-radius:9px;padding:13px 17px;font-weight:bold;cursor:pointer;margin:5px 3px;font-size:15px}
+.primary{background:#176b45;color:white}
+.secondary{background:#e5eee8;color:#174b34}
+.danger{background:#fbe8e8;color:#a32626}
+button:disabled{opacity:.45;cursor:not-allowed}
+#status{padding:12px;background:#edf4ef;border-radius:8px;margin:12px 0;line-height:1.4}
+#previewList{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.preview{border:1px solid #ddd;border-radius:9px;padding:8px;overflow:hidden}
+.preview img,.preview video{width:100%;border-radius:6px}
+.small{font-size:13px;color:#65756b}
+.center{text-align:center}
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <strong>FRUVER CONTROL</strong><br>
+  Registro de evidencia
+</header>
+
+<main>
+  <section class="card">
+    <h2>Capturar evidencia</h2>
+    <div id="status">Conectando con FRUVER CONTROL...</div>
+    <p class="small" id="taskInfo"></p>
+
+    <div id="cameraArea" class="hidden">
+      <video id="liveVideo" autoplay playsinline muted></video>
+      <canvas id="canvas" class="hidden"></canvas>
+      <div class="center">
+        <button class="primary" id="startCameraBtn" onclick="startCamera()">Activar cámara</button>
+        <button class="secondary" id="photoBtn" onclick="takePhoto()" disabled>Tomar foto</button>
+        <button class="secondary" id="recordBtn" onclick="toggleRecording()" disabled>Grabar video</button>
+        <button class="danger" id="stopCameraBtn" onclick="stopCamera()">Apagar cámara</button>
+      </div>
+      <p class="small center" id="recordInfo">Puedes registrar hasta 5 evidencias. Cada video puede durar máximo 30 segundos.</p>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Vista previa</h2>
+    <p class="small" id="countInfo">0 de 5 evidencias preparadas.</p>
+    <div id="previewList"></div>
+    <div class="center" style="margin-top:15px">
+      <button class="primary" id="sendBtn" onclick="sendEvidence()" disabled>Enviar evidencias</button>
+      <button class="secondary" onclick="cancelCapture()">Cancelar</button>
+    </div>
+  </section>
+</main>
+
+<script>
+const MAX_VIDEO_SECONDS = 30;
+const MAX_ITEMS = 5;
+
+let parentOrigin = null;
+let taskId = "";
+let allowedType = "";
+let maxAllowed = MAX_ITEMS;
+let stream = null;
+let captures = [];
+let recording = false;
+let recorder = null;
+let recordedChunks = [];
+let recordingStarted = 0;
+let recordingTimer = null;
+let currentMode = "";
+let initialized = false;
+
+const statusBox = document.getElementById("status");
+const liveVideo = document.getElementById("liveVideo");
+const photoBtn = document.getElementById("photoBtn");
+const recordBtn = document.getElementById("recordBtn");
+const sendBtn = document.getElementById("sendBtn");
+
+function setStatus(message){
+  statusBox.textContent = message;
+}
+
+function trustedParentOrigin(origin){
+  try{
+    const u = new URL(origin);
+    return u.protocol === "https:" &&
+      (u.hostname === "script.google.com" ||
+       u.hostname === "script.googleusercontent.com" ||
+       u.hostname.endsWith(".googleusercontent.com"));
+  }catch(e){
+    return false;
+  }
+}
+
+function announceReady(){
+  if(window.opener && !window.opener.closed){
+    window.opener.postMessage({type:"FC_CAMERA_READY"},"*");
+  }
+}
+
+window.addEventListener("load",()=>{
+  announceReady();
+  setInterval(announceReady,1000);
+});
+
+window.addEventListener("message",event=>{
+  if(event.source !== window.opener) return;
+  if(!trustedParentOrigin(event.origin)) return;
+
+  const data = event.data || {};
+  if(data.type === "FC_CAMERA_INIT"){
+    parentOrigin = event.origin;
+    taskId = String(data.taskId || "");
+    allowedType = String(data.allowedType || "").toUpperCase();
+    maxAllowed = Math.min(MAX_ITEMS,Math.max(1,Number(data.remaining || MAX_ITEMS)));
+
+    if(!taskId){
+      setStatus("No se recibió el identificador de la tarea.");
+      return;
+    }
+
+    initialized = true;
+    document.getElementById("taskInfo").textContent =
+      data.taskName ? "Tarea: " + data.taskName : "Tarea asignada";
+    document.getElementById("cameraArea").classList.remove("hidden");
+    document.getElementById("countInfo").textContent =
+      "Puedes preparar hasta " + maxAllowed + " evidencias.";
+    setStatus("Conexión lista. Pulsa Activar cámara.");
+    window.opener.postMessage({type:"FC_CAMERA_INITIALIZED",taskId:taskId},parentOrigin);
+  }
+
+  if(data.type === "FC_CAMERA_UPLOAD_RESULT"){
+    if(data.success){
+      setStatus("Las evidencias fueron recibidas por FRUVER CONTROL.");
+      window.close();
+    }else{
+      setStatus("No se pudieron guardar las evidencias: " + (data.message || "Error desconocido"));
+      sendBtn.disabled = false;
+    }
+  }
+});
+
+async function startCamera(){
+  if(!initialized){
+    setStatus("Espera la conexión con FRUVER CONTROL.");
+    return;
+  }
+  try{
+    if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+      throw new Error("Este navegador no permite acceder a la cámara.");
+    }
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio:true,
+      video:{facingMode:{ideal:"environment"},width:{ideal:1280},height:{ideal:720}}
+    });
+    liveVideo.srcObject = stream;
+    await liveVideo.play();
+
+    document.getElementById("startCameraBtn").disabled = true;
+    photoBtn.disabled = allowedType === "VIDEO";
+    recordBtn.disabled = allowedType === "FOTO";
+    setStatus("Cámara activa. Puedes capturar la evidencia.");
+  }catch(error){
+    setStatus("No se pudo activar la cámara: " + error.message +
+      ". Revisa los permisos de cámara del navegador.");
+  }
+}
+
+function stopCamera(){
+  if(recording && recorder && recorder.state !== "inactive"){
+    recorder.stop();
+  }
+  if(stream){
+    stream.getTracks().forEach(track=>track.stop());
+    stream = null;
+  }
+  liveVideo.srcObject = null;
+  document.getElementById("startCameraBtn").disabled = false;
+  photoBtn.disabled = true;
+  recordBtn.disabled = true;
+}
+
+function checkMode(type){
+  if(captures.length >= maxAllowed){
+    setStatus("Ya alcanzaste el máximo de evidencias permitido para esta tarea.");
+    return false;
+  }
+  if(currentMode && currentMode !== type){
+    setStatus("No puedes mezclar fotografías y videos en una misma tarea.");
+    return false;
+  }
+  if(allowedType && allowedType !== type){
+    setStatus("Esta tarea ya tiene definido el tipo de evidencia: " + allowedType + ".");
+    return false;
+  }
+  return true;
+}
+
+function takePhoto(){
+  if(!stream || !checkMode("FOTO")) return;
+  if(!liveVideo.videoWidth){
+    setStatus("Espera a que la cámara esté lista.");
+    return;
+  }
+  const canvas = document.getElementById("canvas");
+  canvas.width = liveVideo.videoWidth;
+  canvas.height = liveVideo.videoHeight;
+  canvas.getContext("2d").drawImage(liveVideo,0,0);
+  canvas.toBlob(blob=>{
+    if(!blob){
+      setStatus("No se pudo capturar la fotografía.");
+      return;
+    }
+    currentMode = "FOTO";
+    captures.push({type:"FOTO",blob:blob,mimeType:"image/jpeg",durationSeconds:0});
+    renderPreviews();
+    setStatus("Fotografía capturada. Puedes tomar otra o enviar.");
+  },"image/jpeg",0.88);
+}
+
+function toggleRecording(){
+  if(recording){
+    stopRecording();
+    return;
+  }
+  if(!stream || !checkMode("VIDEO")) return;
+
+  const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus")
+    ? "video/webm;codecs=vp8,opus"
+    : "video/webm";
+
+  try{
+    recorder = new MediaRecorder(stream,{mimeType:mimeType});
+  }catch(e){
+    setStatus("Este navegador no permite grabar video.");
+    return;
+  }
+
+  recordedChunks = [];
+  recordingStarted = Date.now();
+  recorder.ondataavailable = e=>{
+    if(e.data && e.data.size) recordedChunks.push(e.data);
+  };
+  recorder.onstop = ()=>{
+    clearInterval(recordingTimer);
+    const duration = Math.min(MAX_VIDEO_SECONDS,
+      Math.max(1,Math.round((Date.now()-recordingStarted)/1000)));
+    const blob = new Blob(recordedChunks,{type:"video/webm"});
+    if(blob.size){
+      currentMode = "VIDEO";
+      captures.push({type:"VIDEO",blob:blob,mimeType:"video/webm",durationSeconds:duration});
+      renderPreviews();
+      setStatus("Video preparado (" + duration + " segundos).");
+    }
+    recording = false;
+    recordBtn.textContent = "Grabar video";
+  };
+
+  recorder.start();
+  recording = true;
+  recordBtn.textContent = "Detener video";
+  setStatus("Grabando video. Se detendrá automáticamente a los 30 segundos.");
+
+  recordingTimer = setTimeout(()=>{
+    if(recording) stopRecording();
+  },MAX_VIDEO_SECONDS*1000);
+}
+
+function stopRecording(){
+  if(recorder && recorder.state !== "inactive"){
+    recorder.stop();
+  }
+  clearTimeout(recordingTimer);
+  recording = false;
+  recordBtn.textContent = "Grabar video";
+}
+
+function renderPreviews(){
+  const list = document.getElementById("previewList");
+  list.innerHTML = "";
+  captures.forEach((item,index)=>{
+    const url = URL.createObjectURL(item.blob);
+    const div = document.createElement("div");
+    div.className = "preview";
+
+    const media = item.type === "FOTO"
+      ? document.createElement("img")
+      : document.createElement("video");
+    media.src = url;
+    if(item.type === "VIDEO"){
+      media.controls = true;
+      media.playsInline = true;
+    }
+    div.appendChild(media);
+
+    const label = document.createElement("p");
+    label.className = "small";
+    label.textContent = item.type === "FOTO" ? "Fotografía" :
+      "Video (" + item.durationSeconds + " s)";
+    div.appendChild(label);
+
+    const remove = document.createElement("button");
+    remove.className = "danger";
+    remove.textContent = "Eliminar";
+    remove.onclick = ()=>{
+      captures.splice(index,1);
+      if(captures.length === 0) currentMode = "";
+      renderPreviews();
+    };
+    div.appendChild(remove);
+    list.appendChild(div);
+  });
+
+  document.getElementById("countInfo").textContent =
+    captures.length + " de " + maxAllowed + " evidencias preparadas.";
+  sendBtn.disabled = captures.length === 0;
+}
+
+function blobToBase64(blob){
+  return new Promise((resolve,reject)=>{
+    const reader = new FileReader();
+    reader.onload = ()=>{
+      const result = String(reader.result || "");
+      resolve(result.split(",")[1] || "");
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function sendEvidence(){
+  if(!initialized || !parentOrigin || !window.opener){
+    setStatus("No hay conexión con FRUVER CONTROL.");
+    return;
+  }
+  if(!captures.length) return;
+  if(recording) stopRecording();
+
+  sendBtn.disabled = true;
+  setStatus("Preparando evidencias para enviarlas...");
+
+  try{
+    const items = [];
+    for(const item of captures){
+      const base64 = await blobToBase64(item.blob);
+      items.push({
+        type:item.type,
+        mimeType:item.mimeType,
+        dataBase64:base64,
+        durationSeconds:item.durationSeconds
+      });
+    }
+
+    window.opener.postMessage({
+      type:"FC_CAMERA_SUBMIT",
+      taskId:taskId,
+      items:items
+    },parentOrigin);
+
+    setStatus("Evidencias enviadas a FRUVER CONTROL. Esperando confirmación...");
+  }catch(error){
+    setStatus("Error preparando las evidencias: " + error.message);
+    sendBtn.disabled = false;
+  }
+}
+
+function cancelCapture(){
+  stopCamera();
+  if(window.opener && parentOrigin){
+    window.opener.postMessage({type:"FC_CAMERA_CANCEL",taskId:taskId},parentOrigin);
+  }
+  window.close();
+}
+</script>
+</body>
+</html>
